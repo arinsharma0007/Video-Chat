@@ -7,8 +7,9 @@ import { log } from "node:console";
 import { connectToSocket } from "./controllers/socketManager.js";
 import userRoutes from "./routes/users.routes.js";
 import dotenv from "dotenv";
+import { fileURLToPath } from "node:url";
 
-dotenv.config();
+dotenv.config({ path: fileURLToPath(new URL("../.env", import.meta.url)) });
 
 const PORT = process.env.PORT || 8000;
 
@@ -23,12 +24,22 @@ app.use(express.urlencoded({ limit: "40kb", extended: true })); // Parses URL-en
 app.use("/api/v1/users", userRoutes);
 
 const start = async () => {
-  const connectionDb = await mongoose.connect(process.env.MONGO_URI);
+  const mongoUri = process.env.MONGO_URI;
+  if (!mongoUri) {
+    throw new Error(
+      "MONGO_URI is not set. Create backend/.env from backend/.env.example and add your MongoDB connection string."
+    );
+  }
+
+  const connectionDb = await mongoose.connect(mongoUri);
   console.log(`Mongo DB connection host ${connectionDb.connection.host}`);
 
-  server.listen(8000, () => {
+  server.listen(PORT, () => {
     console.log(`App is listening at port ${PORT}`);
   });
 };
 
-start();
+start().catch((error) => {
+  console.error(`Unable to start backend: ${error.message}`);
+  process.exitCode = 1;
+});
