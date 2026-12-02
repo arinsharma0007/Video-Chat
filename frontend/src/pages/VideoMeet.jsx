@@ -53,6 +53,49 @@ export default function VideoMeetComponent() {
   let [askForUsername, setAskForUsername] = useState(true);
 
   let [username, setUsername] = useState("");
+  let [joinError, setJoinError] = useState("");
+
+  const callTabIdRef = useRef(`${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const callLockActiveRef = useRef(false);
+  const callLockKey = `connect-active-call:${window.location.pathname}`;
+
+  const releaseCallLock = () => {
+    callLockActiveRef.current = false;
+    try {
+      const currentLock = JSON.parse(localStorage.getItem(callLockKey) || "null");
+      if (currentLock?.tabId === callTabIdRef.current) {
+        localStorage.removeItem(callLockKey);
+      }
+    } catch (error) {
+      console.warn("Could not release meeting tab lock", error);
+    }
+  };
+
+  useEffect(() => {
+    const refreshCallLock = () => {
+      if (!callLockActiveRef.current) return;
+      try {
+        const currentLock = JSON.parse(localStorage.getItem(callLockKey) || "null");
+        if (currentLock?.tabId === callTabIdRef.current) {
+          localStorage.setItem(callLockKey, JSON.stringify({
+            tabId: callTabIdRef.current,
+            updatedAt: Date.now(),
+          }));
+        }
+      } catch (error) {
+        console.warn("Could not refresh meeting tab lock", error);
+      }
+    };
+    const heartbeat = window.setInterval(refreshCallLock, 15000);
+    window.addEventListener("pagehide", releaseCallLock);
+    return () => {
+      window.clearInterval(heartbeat);
+      window.removeEventListener("pagehide", releaseCallLock);
+      releaseCallLock();
+    };
+    // This lock belongs to this component instance and meeting URL.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const videoRef = useRef([]);
 
@@ -276,24 +319,27 @@ export default function VideoMeetComponent() {
 
   let gotMessageFromServer = (fromId, message) => {
     var signal = JSON.parse(message);
+    const connection = connections[fromId];
+
+    if (!connection || connection.signalingState === "closed") return;
 
     if (fromId !== socketIdRef.current) {
       if (signal.sdp) {
-        connections[fromId]
+        connection
           .setRemoteDescription(new RTCSessionDescription(signal.sdp))
           .then(() => {
             if (signal.sdp.type === "offer") {
-              connections[fromId]
+              connection
                 .createAnswer()
                 .then((description) => {
-                  connections[fromId]
+                  connection
                     .setLocalDescription(description)
                     .then(() => {
                       socketRef.current.emit(
                         "signal",
                         fromId,
                         JSON.stringify({
-                          sdp: connections[fromId].localDescription,
+                          sdp: connection.localDescription,
                         }),
                       );
                     })
@@ -306,11 +352,75 @@ export default function VideoMeetComponent() {
       }
 
       if (signal.ice) {
-        connections[fromId]
+        connection
           .addIceCandidate(new RTCIceCandidate(signal.ice))
           .catch((e) => console.log(e));
       }
     }
+  };
+
+  const createPeerConnection = (peerId) => {
+    if (!peerId || peerId === socketIdRef.current) return null;
+
+    const existingConnection = connections[peerId];
+    if (existingConnection && existingConnection.signalingState !== "closed") {
+      return { connection: existingConnection, created: false };
+    }
+
+    const connection = new RTCPeerConnection(peerConfigConnections);
+    connections[peerId] = connection;
+    connection.onicecandidate = (event) => {
+      if (event.candidate && socketRef.current) {
+        socketRef.current.emit(
+          "signal",
+          peerId,
+          JSON.stringify({ ice: event.candidate }),
+        );
+      }
+    };
+    connection.onaddstream = (event) => {
+      setVideos((currentVideos) => {
+        const found = currentVideos.some((video) => video.socketId === peerId);
+        const updatedVideos = found
+          ? currentVideos.map((video) =>
+              video.socketId === peerId ? { ...video, stream: event.stream } : video,
+            )
+          : [...currentVideos, {
+              socketId: peerId,
+              stream: event.stream,
+              autoplay: true,
+              playsinline: true,
+            }];
+        videoRef.current = updatedVideos;
+        return updatedVideos;
+      });
+    };
+
+    if (window.localStream) {
+      connection.addStream(window.localStream);
+    } else {
+      const silentStream = new MediaStream([black(), silence()]);
+      window.localStream = silentStream;
+      connection.addStream(silentStream);
+    }
+
+    return { connection, created: true };
+  };
+
+  const createOfferFor = (peerId, connection) => {
+    connection
+      .createOffer()
+      .then((description) => connection.setLocalDescription(description))
+      .then(() => {
+        if (socketRef.current && connection.signalingState !== "closed") {
+          socketRef.current.emit(
+            "signal",
+            peerId,
+            JSON.stringify({ sdp: connection.localDescription }),
+          );
+        }
+      })
+      .catch((error) => console.log(error));
   };
 
   let connectToSocketServer = () => {
@@ -325,97 +435,30 @@ export default function VideoMeetComponent() {
       socketRef.current.on("chat-message", addMessage);
 
       socketRef.current.on("user-left", (id) => {
+        if (connections[id]) {
+          connections[id].close();
+          delete connections[id];
+        }
+        videoRef.current = videoRef.current.filter((video) => video.socketId !== id);
         setVideos((videos) => videos.filter((video) => video.socketId !== id));
       });
 
       socketRef.current.on("user-joined", (id, clients) => {
-        clients.forEach((socketListId) => {
-          connections[socketListId] = new RTCPeerConnection(
-            peerConfigConnections,
-          );
-          // Wait for their ice candidate
-          connections[socketListId].onicecandidate = function (event) {
-            if (event.candidate != null) {
-              socketRef.current.emit(
-                "signal",
-                socketListId,
-                JSON.stringify({ ice: event.candidate }),
-              );
-            }
-          };
+        const peerIds = [...new Set(clients || [])].filter(
+          (peerId) => peerId && peerId !== socketIdRef.current,
+        );
+        const newConnections = [];
 
-          // Wait for their video stream
-          connections[socketListId].onaddstream = (event) => {
-            console.log("BEFORE:", videoRef.current);
-            console.log("FINDING ID: ", socketListId);
-
-            let videoExists = videoRef.current.find(
-              (video) => video.socketId === socketListId,
-            );
-
-            if (videoExists) {
-              console.log("FOUND EXISTING");
-
-              // Update the stream of the existing video
-              setVideos((videos) => {
-                const updatedVideos = videos.map((video) =>
-                  video.socketId === socketListId
-                    ? { ...video, stream: event.stream }
-                    : video,
-                );
-                videoRef.current = updatedVideos;
-                return updatedVideos;
-              });
-            } else {
-              // Create a new video
-              console.log("CREATING NEW");
-              let newVideo = {
-                socketId: socketListId,
-                stream: event.stream,
-                autoplay: true,
-                playsinline: true,
-              };
-
-              setVideos((videos) => {
-                const updatedVideos = [...videos, newVideo];
-                videoRef.current = updatedVideos;
-                return updatedVideos;
-              });
-            }
-          };
-
-          // Add the local video stream
-          if (window.localStream !== undefined && window.localStream !== null) {
-            connections[socketListId].addStream(window.localStream);
-          } else {
-            let blackSilence = (...args) =>
-              new MediaStream([black(...args), silence()]);
-            window.localStream = blackSilence();
-            connections[socketListId].addStream(window.localStream);
-          }
+        peerIds.forEach((peerId) => {
+          const result = createPeerConnection(peerId);
+          if (result?.created) newConnections.push([peerId, result.connection]);
         });
 
+        // Only the socket that just joined offers to the participants already in the room.
         if (id === socketIdRef.current) {
-          for (let id2 in connections) {
-            if (id2 === socketIdRef.current) continue;
-
-            try {
-              connections[id2].addStream(window.localStream);
-            } catch (e) {}
-
-            connections[id2].createOffer().then((description) => {
-              connections[id2]
-                .setLocalDescription(description)
-                .then(() => {
-                  socketRef.current.emit(
-                    "signal",
-                    id2,
-                    JSON.stringify({ sdp: connections[id2].localDescription }),
-                  );
-                })
-                .catch((e) => console.log(e));
-            });
-          }
+          newConnections.forEach(([peerId, connection]) => {
+            createOfferFor(peerId, connection);
+          });
         }
       });
     });
@@ -462,6 +505,7 @@ export default function VideoMeetComponent() {
       let tracks = localVideoref.current.srcObject.getTracks();
       tracks.forEach((track) => track.stop());
     } catch (e) {}
+    releaseCallLock();
     window.location.href = "/";
   };
 
@@ -495,6 +539,22 @@ export default function VideoMeetComponent() {
   };
 
   let connect = () => {
+    try {
+      const activeCall = JSON.parse(localStorage.getItem(callLockKey) || "null");
+      const lockIsFresh = activeCall && Date.now() - activeCall.updatedAt < 120000;
+      if (lockIsFresh && activeCall.tabId !== callTabIdRef.current) {
+        setJoinError("This meeting is already open in another tab. Switch to that tab or leave the call there before joining here.");
+        return;
+      }
+      localStorage.setItem(callLockKey, JSON.stringify({
+        tabId: callTabIdRef.current,
+        updatedAt: Date.now(),
+      }));
+      callLockActiveRef.current = true;
+    } catch (error) {
+      console.warn("Could not claim meeting tab lock", error);
+    }
+    setJoinError("");
     setAskForUsername(false);
     getMedia();
   };
@@ -521,6 +581,7 @@ export default function VideoMeetComponent() {
           onKeyDown={(e) => { if (e.key === "Enter" && username.trim()) connect(); }}
           autoComplete="name"
         />
+        {joinError && <p className={styles.joinError} role="alert">{joinError}</p>}
         <Button className={styles.joinButton} fullWidth variant="contained" onClick={connect} disabled={!username.trim()}>
           Join meeting <VideoCallRoundedIcon />
         </Button>

@@ -20,6 +20,9 @@ export const connectToSocket = (server) => {
       if (connections[path] === undefined) {
         connections[path] = [];
       }
+      // Socket.IO can emit "connect" again after reconnecting. A socket should
+      // only be registered once in a room, or peers will receive duplicate IDs.
+      if (connections[path].includes(socket.id)) return;
       connections[path].push(socket.id);
       timeOnLine[socket.id] = new Date();
 
